@@ -776,11 +776,32 @@ function savePre(form) {
 startFromRoute();
 window.addEventListener('hashchange', startFromRoute);
 
-/* ---------- Versão pública (GitHub Pages): registro no Formulário Google ---------- */
-const FORM_URL = 'https://docs.google.com/forms/d/e/1FAIpQLSelB6s_RPBhoVlIig5PBWTgLV4QIQc2q748EMKbzr01kAhiXA/formResponse';
-const FORM_ENTRY = 'entry.1853429748';
+/* ---------- Versão pública (GitHub Pages): registro no Supabase ---------- */
+const ENDPOINT = 'https://fqpyvooepmuvjrpsogkk.supabase.co/functions/v1/registrar';
+const QUEUE_KEY = 'seiva-pendentes';
 let lastSent = '';
 let sendFailed = false;
+let confirmed = '';
+let sending = false;
+
+function readQueue() {
+  try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '{}') || {}; } catch (e) { return {}; }
+}
+function writeQueue(q) {
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); } catch (e) { /* sem armazenamento */ }
+}
+function postBody(body) {
+  return fetch(ENDPOINT, { method: 'POST', headers: { 'content-type': 'text/plain' }, body, keepalive: body.length < 60000 })
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return true; });
+}
+/* Reenvia o que ficou pendente em visitas anteriores (sem internet, aba fechada...). */
+function flushQueue() {
+  const q = readQueue();
+  Object.keys(q).forEach(id => {
+    if (tlog && id === tlog.id) return;
+    postBody(q[id]).then(() => { const cur = readQueue(); if (cur[id] === q[id]) { delete cur[id]; writeQueue(cur); } }).catch(() => {});
+  });
+}
 
 function parseRoute() {
   const h = location.hash.slice(1).toLowerCase();
@@ -809,12 +830,26 @@ function send(beacon) {
   const sig = tlog.passos.length + '|' + tlog.status + '|' + (tlog.pre ? 1 : 0) + '|' + (tlog.respostas ? 1 : 0);
   if (sig === lastSent) return;
   lastSent = sig;
-  const data = new URLSearchParams();
-  data.append(FORM_ENTRY, payload());
-  if (beacon && navigator.sendBeacon) { navigator.sendBeacon(FORM_URL, data); return; }
-  fetch(FORM_URL, { method: 'POST', mode: 'no-cors', body: data, keepalive: true })
-    .then(() => { sendFailed = false; })
-    .catch(() => { sendFailed = true; lastSent = ''; if (state.step === 'thanks') render(); });
+  const body = payload();
+  const id = tlog.id;
+  const q = readQueue(); q[id] = body; writeQueue(q);
+  const done = () => {
+    const cur = readQueue(); if (cur[id] === body) { delete cur[id]; writeQueue(cur); }
+    confirmed = sig; sendFailed = false; sending = false;
+    if (state.step === 'thanks') render();
+  };
+  if (beacon && navigator.sendBeacon) {
+    /* Página sendo fechada: o navegador entrega depois. Fica na fila até a próxima visita confirmar. */
+    navigator.sendBeacon(ENDPOINT, new Blob([body], { type: 'text/plain' }));
+    return;
+  }
+  sending = true;
+  const attempt = n => postBody(body).then(done).catch(() => {
+    if (n < 3) { setTimeout(() => attempt(n + 1), 1500 * (n + 1)); return; }
+    sending = false; sendFailed = true; lastSent = '';
+    if (state.step === 'thanks') render();
+  });
+  attempt(1);
 }
 
 function persist() {
@@ -824,6 +859,7 @@ function persist() {
 
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') send(true); });
 window.addEventListener('pagehide', () => send(true));
+setTimeout(flushQueue, 2000);
 
 views.intro = () => title('Me ajuda a testar um app de crédito?', 'É para o meu trabalho de conclusão do MBA. Leva de 5 a 7 minutos.') +
   '<section class="panel verification-guide"><h2>Como funciona</h2><ul>' +
@@ -835,15 +871,21 @@ views.intro = () => title('Me ajuda a testar um app de crédito?', 'É para o me
 
 views.thanks = () => {
   const head = '<div class="done-mark" aria-hidden="true">✓</div>' + title('Obrigado por testar!', 'Sua participação ajuda a melhorar esta ideia.');
-  if (!sendFailed) return head + '<p class="notice" role="status">Pronto! Suas respostas foram enviadas. Pode fechar esta página.</p>';
+  if (!sendFailed && confirmed && confirmed === lastSent) return head + '<p class="notice" role="status">Pronto! Suas respostas foram gravadas. Pode fechar esta página.</p>';
+  if (!sendFailed) return head + '<p class="notice" role="status">Enviando suas respostas… não feche esta página ainda.</p>';
   const code = resultCode();
   const text = 'Resultado do teste Seiva ' + tlog.participante + '-' + tlog.variante + ':\n' + code;
   return head +
-    '<section class="panel info-panel"><h2>Sem internet no envio</h2><p>Não conseguimos enviar suas respostas. Toque no botão abaixo e mande a mensagem para quem te convidou.</p></section>' +
-    footer('<a class="button-link primary" href="https://wa.me/?text=' + encodeURIComponent(text) + '">Enviar pelo WhatsApp</a>',
-      '<button type="button" class="secondary" id="copy-code">Copiar resultado</button>') +
+    '<section class="panel info-panel"><h2>Não conseguimos enviar</h2><p>Confira a internet e toque em "Tentar de novo". Se não der, mande o resultado pelo WhatsApp para quem te convidou.</p></section>' +
+    footer('<button type="button" class="primary" id="retry-send">Tentar de novo</button>',
+      '<a class="button-link secondary" href="https://wa.me/?text=' + encodeURIComponent(text) + '">Enviar pelo WhatsApp</a>') +
     '<textarea class="result-code" readonly rows="3" aria-label="Código do resultado">' + escapeHTML(code) + '</textarea>';
 };
+
+screen.addEventListener('click', event => {
+  if (event.target.id !== 'retry-send') return;
+  sendFailed = false; lastSent = ''; render(); send(false);
+});
 
 /* Mantém o botão de continuar visível acima do teclado nos campos curtos. */
 screen.addEventListener('focusin', event => {
